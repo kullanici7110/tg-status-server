@@ -6,8 +6,10 @@ app.use(express.json({ limit: "1mb" }));
 
 // ===== ENV =====
 const TG_SECRET = process.env.TG_SECRET || "x";
+const TG_CHAT_ID = process.env.TG_CHAT_ID ? Number(process.env.TG_CHAT_ID) : null;
+
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
-const FIREBASE_SA_JSON = process.env.FIREBASE_SA_JSON; // JSON'un TAM METNİ
+const FIREBASE_SA_JSON = process.env.FIREBASE_SA_JSON;
 // ==============
 
 // Firebase init
@@ -16,7 +18,6 @@ try {
   if (!FIREBASE_PROJECT_ID) throw new Error("FIREBASE_PROJECT_ID missing");
 
   const serviceAccount = JSON.parse(FIREBASE_SA_JSON);
-
   admin.initializeApp({
     credential: admin.credential.cert(serviceAccount),
     projectId: FIREBASE_PROJECT_ID,
@@ -30,55 +31,55 @@ try {
 // Basit token store (şimdilik tek cihaz)
 let DEVICE_FCM_TOKEN = null;
 
-// Son bildirim dedupe
-let lastStatus = null;          // "online" | "offline"
-let lastNotifKey = null;        // `${status}:${message_id}:${edit_date_or_date}`
+// spam/dedupe
+let lastStatus = null;      // "online" | "offline"
+let lastNotifKey = null;    // `${status}:${message_id}:${edit_date_or_date}`
 
-// Health
 app.get("/", (req, res) => res.send("ok"));
 
-// Android token kaydı (sonra uygulamadan çağıracağız)
+// Android uygulama buraya FCM token yollayacak
 app.post("/register", (req, res) => {
   const { token } = req.body || {};
   if (!token) return res.status(400).json({ ok: false, err: "token missing" });
+
   DEVICE_FCM_TOKEN = token;
-  console.log("FCM token registered:", token.slice(0, 20) + "...");
+  console.log("FCM token registered:", token.slice(0, 24) + "...");
   res.json({ ok: true });
 });
 
 // ---- Helpers ----
-function pickMessage(update) {
-  return (
-    update?.message ||
-    update?.edited_message ||          // <<<< EN ÖNEMLİSİ
-    update?.channel_post ||
-    update?.edited_channel_post ||
-    null
-  );
+function pickMessageAndKind(update) {
+  if (update?.edited_message) return { msg: update.edited_message, kind: "edited_message" };
+  if (update?.message) return { msg: update.message, kind: "message" };
+  if (update?.edited_channel_post) return { msg: update.edited_channel_post, kind: "edited_channel_post" };
+  if (update?.channel_post) return { msg: update.channel_post, kind: "channel_post" };
+  return { msg: null, kind: "unknown" };
 }
 
 function detectStatus(text) {
-  // Offline mesajının içinde 🟢 satırı da olabiliyor -> OFFLINE ÖNCELİK
+  // Offline mesajı çoğu zaman online satırlarını da içerir -> OFFLINE ÖNCELİK
   const t = String(text || "");
-
   if (/🔴\s*ÇEVRİM\s*DIŞI/i.test(t) || t.includes("🔴")) return "offline";
   if (/🟢\s*ÇEVRİM\s*İÇİ/i.test(t) || t.includes("🟢")) return "online";
   return null;
 }
 
 function parseDurationToSeconds(text) {
-  // Örn: "⏱ 46 sn" / "⏱ 4 dk" / "⏱ 1 saat" / "⏱ 1 dk 30 sn"
+  // Örn:
+  // ⏱ 46 sn
+  // ⏱ 4 dk
+  // ⏱ 1 dk 30 sn
+  // ⏱ 1 saat 5 dk 10 sn
   const t = String(text || "");
 
-  // dk + sn beraber yakala
-  const minMatch = t.match(/⏱\s*(\d+)\s*dk/i);
-  const secMatch = t.match(/⏱.*?(\d+)\s*sn/i);
-  const hourMatch = t.match(/⏱\s*(\d+)\s*saat/i);
+  const h = t.match(/⏱[^0-9]*?(\d+)\s*saat/i);
+  const m = t.match(/⏱.*?(\d+)\s*dk/i);
+  const s = t.match(/⏱.*?(\d+)\s*sn/i);
 
   let sec = 0;
-  if (hourMatch) sec += parseInt(hourMatch[1], 10) * 3600;
-  if (minMatch) sec += parseInt(minMatch[1], 10) * 60;
-  if (secMatch) sec += parseInt(secMatch[1], 10);
+  if (h) sec += parseInt(h[1], 10) * 3600;
+  if (m) sec += parseInt(m[1], 10) * 60;
+  if (s) sec += parseInt(s[1], 10);
 
   return sec > 0 ? sec : null;
 }
@@ -86,60 +87,75 @@ function parseDurationToSeconds(text) {
 function formatDuration(sec) {
   if (sec == null) return null;
   if (sec < 60) return `${sec} sn`;
-  const m = Math.floor(sec / 60);
-  const r = sec % 60;
-  if (r === 0) return `${m} dk`;
-  return `${m} dk ${r} sn`;
+
+  const h = Math.floor(sec / 3600);
+  const remH = sec % 3600;
+  const m = Math.floor(remH / 60);
+  const s = remH % 60;
+
+  if (h > 0 && s > 0) return `${h} saat ${m} dk ${s} sn`;
+  if (h > 0) return `${h} saat ${m} dk`;
+  if (s === 0) return `${m} dk`;
+  return `${m} dk ${s} sn`;
 }
 
 // Telegram webhook
 app.post(`/tg/${TG_SECRET}`, async (req, res) => {
+  // Telegram hızlı 200 ister
+  res.json({ ok: true });
+
   try {
-    // Telegram hemen 200 bekler, geciktirmeyelim:
-    res.json({ ok: true });
-
     const upd = req.body;
+    const { msg, kind } = pickMessageAndKind(upd);
 
-    const msg = pickMessage(upd);
-    if (!msg) return;
+    if (!msg) {
+      console.log("WEBHOOK HIT but no msg. keys=", Object.keys(upd || {}));
+      return;
+    }
 
-    const text = msg.text || msg.caption || "";
-    if (!text) return;
+    const chatId = msg?.chat?.id;
+    const text = msg?.text || msg?.caption || "";
+    const messageId = msg?.message_id;
+    const date = msg?.date || 0;
+    const editDate = msg?.edit_date || 0;
 
-    // Log: webhook vuruyor mu
+    // LOG: edit geliyor mu net gör
     console.log("WEBHOOK HIT:", {
-      update_id: upd.update_id,
-      has_message: !!upd.message,
-      has_edited_message: !!upd.edited_message,
-      message_id: msg.message_id,
-      date: msg.date,
-      edit_date: msg.edit_date,
+      kind,
+      update_id: upd?.update_id,
+      chat_id: chatId,
+      message_id: messageId,
+      date,
+      edit_date: editDate,
+      text_preview: String(text).slice(0, 60).replace(/\n/g, " | "),
     });
+
+    // sadece hedef chat
+    if (TG_CHAT_ID && chatId !== TG_CHAT_ID) return;
+
+    if (!text) return;
 
     const status = detectStatus(text);
     if (!status) return;
 
-    const dedupeKey = `${status}:${msg.message_id}:${msg.edit_date || msg.date || 0}`;
-    if (dedupeKey === lastNotifKey) return;
+    // dedupe: aynı mesaj aynı edit_date tekrar gelmesin
+    const key = `${status}:${messageId}:${editDate || date || 0}`;
+    if (key === lastNotifKey) return;
 
-    // status değişmediyse bile (online->online edit vs) istemiyorsan burada kesebilirsin
-    // Ama senin senaryoda online -> offline edit var. O yüzden status aynıysa keselim:
+    // status aynıysa spam olmasın
     if (status === lastStatus) {
-      // yine de aynı status editleri spam olmasın
-      lastNotifKey = dedupeKey;
+      lastNotifKey = key;
       return;
     }
 
     lastStatus = status;
-    lastNotifKey = dedupeKey;
+    lastNotifKey = key;
 
     const durSec = status === "offline" ? parseDurationToSeconds(text) : null;
     const durText = formatDuration(durSec);
 
     console.log("STATUS:", status, "duration:", durText || "-");
-    console.log("TEXT:", String(text).replace(/\n/g, " | "));
 
-    // Token yoksa push atamayız (app bağlanınca gelecek)
     if (!DEVICE_FCM_TOKEN) {
       console.log("No DEVICE_FCM_TOKEN yet (skip push).");
       return;
@@ -155,6 +171,8 @@ app.post(`/tg/${TG_SECRET}`, async (req, res) => {
       data: {
         status,
         duration: durText || "",
+        kind,
+        chat_id: String(chatId ?? ""),
       },
       android: { priority: "high" },
     });
@@ -162,7 +180,6 @@ app.post(`/tg/${TG_SECRET}`, async (req, res) => {
     console.log("FCM sent:", status);
   } catch (e) {
     console.log("Webhook handler error:", String(e));
-    // res zaten döndü; sadece log
   }
 });
 
